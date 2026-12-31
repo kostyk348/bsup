@@ -10,6 +10,12 @@
 
 `bsup` keeps agent helper processes alive without systemd (this machine runs dinit): units live in `units/<name>.toml`, runtime state in `state/<name>.json`, output in `logs/<name>.log`. Spawning and signalling go through `/bin/sh` (nohup + `kill -0`/`kill -TERM`), the logic and state are Blood.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="bsup terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="bsup pipeline" width="100%"></p>
+
 ## Build and run
 
 ```sh
