@@ -1,0 +1,510 @@
+/// bsup — a systemd-shaped supervisor for agent units: TOML unit files, start/stop/restart,
+/// status, logs and a one-shot monitor pass that restarts dead units per policy.
+/// Spawning and signalling go through `/bin/sh` (Bash is allowed in this workspace), state is JSON.
+namespace bsup
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+bsup — systemd-shaped supervisor for agent units (TOML units, start/stop/status/logs/monitor)
+
+Usage:
+  bsup install NAME --cmd "..." [--restart always|on-failure|no] [--cwd DIR]
+  bsup start NAME | stop NAME | restart NAME
+  bsup status
+  bsup logs NAME [--lines N]
+  bsup list
+  bsup monitor
+  bsup help | --version
+
+State dir: --dir DIR or $$BSUP_DIR or ~/.local/share/bsup
+  units/<name>.toml   unit definition (name, cmd, restart, cwd)
+  state/<name>.json   runtime state (name, pid, status, restarts)
+  logs/<name>.log     stdout + stderr of the unit
+
+`monitor` is a one-shot pass (run it from cron or a loop): it checks every unit and starts the
+ones that are down when the policy allows (always / on-failure), counting restarts.
+"""
+
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// Unit definition (units/<name>.toml).
+@derive(std.Json)
+pub struct Unit {
+    pub name: str = "",
+    pub cmd: str = "",
+    pub restart: str = "no",
+    pub cwd: str = "",
+}
+
+/// Runtime state (state/<name>.json).
+@derive(std.Json)
+pub struct UnitState {
+    pub name: str = "",
+    pub pid: i64 = 0,
+    pub status: str = "stopped",
+    pub restarts: u64 = 0,
+}
+
+pub fn default_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BSUP_DIR") {
+        .Some(v) => if v.is_empty() { home_dir() } else { v.trim() },
+        .None => home_dir(),
+    }
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { ".".clone() } else { std.path.join(h.trim(), ".local/share/bsup") },
+        .None => ".".clone(),
+    }
+}
+
+fn mkdirs(path: str) -> Result<(), Fail> needs { std.os.Libc } {
+    try {
+        std.os.mkdir_all(path.clone())?
+        .Ok(())
+    } catch {
+        std.os.Errno { .. } => .Err(fail_msg("cannot create directory $path")),
+    }
+}
+
+fn esc_dq(s: str) -> str {
+    let t: str = std.text.replace(s.clone(), "\\", "\\\\")
+    let t = std.text.replace(t, "\"", "\\\"")
+    let t = std.text.replace(t, "`", "\\`")
+    let bs: str = "\\"
+    std.text.replace(t, "$", "${bs}$$")
+}
+
+/// Run a shell snippet and return its stdout (empty string on failure).
+fn sh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh".clone())
+    cmd.args = ["-c".clone(), script.clone()].to_vec()
+    let res: Result<str, Fail> = try {
+        let o: std.sys.Output = std.sys.Process.run(cmd)?
+        .Ok(o.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .Ok("".clone()),
+        std.sys.Nonzero { .. } => .Ok("".clone()),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+fn read_text(path: str) -> Result<str, Fail> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot read $path")),
+        std.Malformed { .. } => .Err(fail_msg("$path is not valid UTF-8")),
+    }
+}
+
+fn write_text(path: str, text: str) -> Result<(), Fail> needs { std.sys.Fs } {
+    let bytes: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+}
+
+fn unit_path(dir: str, name: str) -> str {
+    std.path.join(std.path.join(dir.clone(), "units"), "${name}.toml")
+}
+
+fn state_path(dir: str, name: str) -> str {
+    std.path.join(std.path.join(dir.clone(), "state"), "${name}.json")
+}
+
+fn log_path(dir: str, name: str) -> str {
+    std.path.join(std.path.join(dir.clone(), "logs"), "${name}.log")
+}
+
+fn load_unit(dir: str, name: str) -> Result<Unit, Fail> needs { std.sys.Fs } {
+    let text: str = read_text(unit_path(dir.clone(), name.clone()))?
+    let doc_r: Result<toml.Value, Fail> = try {
+        .Ok(toml.parse(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => .Err(fail_msg("unit ${name}.toml TOML error at ${line}:${col}: ${msg}")),
+    }
+    let doc: toml.Value = match doc_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let cmd: str = doc.get_str("cmd") ?? ""
+    if cmd.is_empty() {
+        return .Err(fail_msg("unit ${name} has no cmd"))
+    }
+    .Ok(Unit {
+        name: doc.get_str("name") ?? name.clone(),
+        cmd: cmd,
+        restart: doc.get_str("restart") ?? "no".clone(),
+        cwd: doc.get_str("cwd") ?? "".clone(),
+    })
+}
+
+fn load_state(dir: str, name: str) -> UnitState needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(state_path(dir.clone(), name.clone())) ?? ""
+    if text.is_empty() {
+        return UnitState { name: name.clone(), pid: 0i64, status: "stopped".clone(), restarts: 0u64 }
+    }
+    let res: Result<UnitState, Fail> = try {
+        .Ok(std.json.decode<UnitState>(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("bad state")),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => UnitState { name: name.clone(), pid: 0i64, status: "stopped".clone(), restarts: 0u64 },
+    }
+}
+
+fn save_state(dir: str, st: UnitState) -> Result<(), Fail> needs { std.sys.Fs } {
+    write_text(state_path(dir.clone(), st.name.clone()), std.json.encode(st))
+}
+
+fn is_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0i64 {
+        return false
+    }
+    let out: str = sh("kill -0 ${pid} 2>/dev/null && echo alive || echo dead")
+    std.text.contains(out.clone(), "alive")
+}
+
+fn list_units(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(std.path.join(dir.clone(), "units")) ?? Vec.new<std.sys.DirEntry>()
+    for e in listed {
+        if std.text.ends_with(e.name, ".toml") {
+            let stem: str = e.name.clone()
+            out.push(stem[0..stem.len() - 5u64].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Start a unit: spawn through /bin/sh, remember the pid, append output to logs/<name>.log.
+pub fn start_unit(dir: str, name: str) -> Result<UnitState, Fail> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let unit: Unit = load_unit(dir.clone(), name.clone())?
+    let st: UnitState = load_state(dir.clone(), name.clone())
+    if is_alive(st.pid) {
+        return .Err(fail_msg("unit ${name} is already running (pid ${st.pid})"))
+    }
+    mkdirs(std.path.join(dir.clone(), "logs"))?
+    mkdirs(std.path.join(dir.clone(), "state"))?
+    let log: str = log_path(dir.clone(), name.clone())
+    let cd: str = if unit.cwd.is_empty() { "".clone() } else { "cd \"${esc_dq(unit.cwd.clone())}\" && ".clone() }
+    let script = "${cd}nohup sh -c \"${esc_dq(unit.cmd.clone())}\" >> \"${esc_dq(log.clone())}\" 2>&1 & echo $$!"
+    let out: str = sh(script)
+    let pid_t: str = std.text.trim(out.clone())
+    let pid_r: Result<i64, Fail> = try {
+        .Ok(std.num.parse_i64(pid_t.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err(fail_msg("could not read the pid from '${pid_t}'")),
+        std.Overflow { .. } => .Err(fail_msg("pid overflow")),
+    }
+    let pid: i64 = match pid_r {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let next = UnitState { name: name.clone(), pid: pid, status: "running".clone(), restarts: st.restarts }
+    save_state(dir.clone(), next.clone())?
+    .Ok(next)
+}
+
+pub fn stop_unit(dir: str, name: str) -> Result<UnitState, Fail> needs { std.sys.Fs, std.sys.Process } {
+    let st: UnitState = load_state(dir.clone(), name.clone())
+    if st.pid > 0i64 {
+        let _: str = sh("kill -TERM ${st.pid} 2>/dev/null; echo ok")
+    }
+    let next = UnitState { name: name.clone(), pid: 0i64, status: "stopped".clone(), restarts: st.restarts }
+    save_state(dir.clone(), next.clone())?
+    .Ok(next)
+}
+
+fn tail_lines(text: str, n: u64) -> str {
+    let lines: Vec<str> = std.text.split(text.clone(), "\n")
+    let total: u64 = lines.len()
+    let count: u64 = if total > 0u64 && lines[total - 1u64].is_empty() { total - 1u64 } else { total }
+    let start: u64 = if count > n { count - n } else { 0u64 }
+    let out = ""
+    let i: u64 = start
+    while i < count {
+        out.push("${lines[i].clone()}\n")
+        i += 1u64
+    }
+    out
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+struct Opts {
+    cmd: str,
+    name: str,
+    dir: str,
+    unit_cmd: str,
+    restart: str,
+    cwd: str,
+    lines: u64,
+}
+
+fn default_opts(dir: str) -> Opts {
+    Opts { cmd: "", name: "", dir: dir.clone(), unit_cmd: "", restart: "no".clone(), cwd: "".clone(), lines: 20u64 }
+}
+
+fn parse_args(args: Vec<str>, dir: str) -> Result<Opts, Fail> {
+    let o = default_opts(dir)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--dir" || a == "--cmd" || a == "--restart" || a == "--cwd" || a == "--lines" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("$a needs a value"))
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--dir" {
+                o.dir = v
+            } else if a == "--cmd" {
+                o.unit_cmd = v
+            } else if a == "--restart" {
+                o.restart = v
+            } else if a == "--cwd" {
+                o.cwd = v
+            } else {
+                let parsed: Result<u64, Fail> = try {
+                    .Ok(std.num.parse_u64(v.clone())?)
+                } catch {
+                    std.Malformed { .. } => .Err(fail_msg("--lines expects a number")),
+                    std.Overflow { .. } => .Err(fail_msg("--lines is too large")),
+                }
+                match parsed {
+                    .Ok(n) => { o.lines = n }
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+            i += 2u64
+        } else if o.cmd.is_empty() {
+            o.cmd = a.clone()
+            i += 1u64
+        } else if o.name.is_empty() {
+            o.name = a.clone()
+            i += 1u64
+        } else {
+            return .Err(fail_msg("unexpected argument '$a'"))
+        }
+    }
+    .Ok(o)
+}
+
+fn cmd_status(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.sys.Process } {
+    let units: Vec<str> = list_units(o.dir.clone())
+    if units.len() == 0u64 {
+        return .Ok("no units installed in ${o.dir}/units\n")
+    }
+    let out = "UNIT\tSTATE\tPID\tRESTARTS\tPOLICY\n"
+    for name in units {
+        let unit_r: Result<Unit, Fail> = load_unit(o.dir.clone(), name.clone())
+        let policy: str = match unit_r {
+            .Ok(u) => u.restart.clone(),
+            .Err(_) => "?".clone(),
+        }
+        let st: UnitState = load_state(o.dir.clone(), name.clone())
+        let alive: bool = is_alive(st.pid)
+        let state: str = if alive {
+            "running".clone()
+        } else if st.status == "running" {
+            "dead".clone()
+        } else {
+            "stopped".clone()
+        }
+        out.push("${name}\t${state}\t${st.pid}\t${st.restarts}\t${policy}\n")
+    }
+    .Ok(out)
+}
+
+fn cmd_monitor(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let units: Vec<str> = list_units(o.dir.clone())
+    let out = ""
+    let checked: u64 = 0u64
+    let restarted: u64 = 0u64
+    for name in units {
+        checked += 1u64
+        let unit: Unit = load_unit(o.dir.clone(), name.clone())?
+        let st: UnitState = load_state(o.dir.clone(), name.clone())
+        if is_alive(st.pid) {
+            out.push("ok    ${name} (pid ${st.pid})\n")
+        } else {
+            let allow: bool = unit.restart == "always" || (unit.restart == "on-failure" && st.status != "stopped")
+            if allow {
+                match start_unit(o.dir.clone(), name.clone()) {
+                    .Ok(next) => {
+                        let bumped = UnitState { name: name.clone(), pid: next.pid, status: next.status.clone(), restarts: st.restarts + 1u64 }
+                        save_state(o.dir.clone(), bumped.clone())?
+                        out.push("start ${name} (pid ${next.pid}, restarts ${bumped.restarts}, policy ${unit.restart})\n")
+                        restarted += 1u64
+                    }
+                    .Err(e) => out.push("FAIL  ${name}: ${e.message}\n"),
+                }
+            } else {
+                out.push("down  ${name} (policy ${unit.restart})\n")
+            }
+        }
+    }
+    out.push("monitor: ${checked} units, ${restarted} started\n")
+    .Ok(out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args, default_dir()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bsup: ${e.message}")
+                return 2u8
+            }
+        }
+        if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" {
+            return emit(USAGE)
+        }
+        if o.cmd == "--version" || o.cmd == "-V" {
+            return emit("bsup ${VERSION}\n")
+        }
+        if o.cmd.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let res: Result<str, Fail> = if o.cmd == "install" {
+            if o.name.is_empty() || o.unit_cmd.is_empty() {
+                .Err(fail_msg("install needs NAME and --cmd"))
+            } else {
+                match mkdirs(std.path.join(o.dir.clone(), "units")) {
+                    .Ok(_) => {
+                        let text = "name = ${std.json.encode(o.name.clone())}\ncmd = ${std.json.encode(o.unit_cmd.clone())}\nrestart = ${std.json.encode(o.restart.clone())}\ncwd = ${std.json.encode(o.cwd.clone())}\n"
+                        match write_text(unit_path(o.dir.clone(), o.name.clone()), text) {
+                            .Ok(_) => .Ok("installed unit ${o.name} (restart ${o.restart})\n"),
+                            .Err(e) => .Err(e),
+                        }
+                    }
+                    .Err(e) => .Err(e),
+                }
+            }
+        } else if o.cmd == "start" {
+            if o.name.is_empty() {
+                .Err(fail_msg("start needs a unit name"))
+            } else {
+                match start_unit(o.dir.clone(), o.name.clone()) {
+                    .Ok(st) => .Ok("started ${st.name} pid ${st.pid}\n"),
+                    .Err(e) => .Err(e),
+                }
+            }
+        } else if o.cmd == "stop" {
+            if o.name.is_empty() {
+                .Err(fail_msg("stop needs a unit name"))
+            } else {
+                match stop_unit(o.dir.clone(), o.name.clone()) {
+                    .Ok(st) => .Ok("stopped ${st.name}\n"),
+                    .Err(e) => .Err(e),
+                }
+            }
+        } else if o.cmd == "restart" {
+            if o.name.is_empty() {
+                .Err(fail_msg("restart needs a unit name"))
+            } else {
+                match stop_unit(o.dir.clone(), o.name.clone()) {
+                    .Ok(_) => match start_unit(o.dir.clone(), o.name.clone()) {
+                        .Ok(st) => .Ok("restarted ${st.name} pid ${st.pid}\n"),
+                        .Err(e) => .Err(e),
+                    },
+                    .Err(e) => .Err(e),
+                }
+            }
+        } else if o.cmd == "status" {
+            cmd_status(o)
+        } else if o.cmd == "monitor" {
+            cmd_monitor(o)
+        } else if o.cmd == "list" {
+            let units: Vec<str> = list_units(o.dir.clone())
+            .Ok("${std.text.join(units, "\n")}\n")
+        } else if o.cmd == "logs" {
+            if o.name.is_empty() {
+                .Err(fail_msg("logs needs a unit name"))
+            } else {
+                match read_text(log_path(o.dir.clone(), o.name.clone())) {
+                    .Ok(t) => .Ok(tail_lines(t, o.lines)),
+                    .Err(e) => .Err(e),
+                }
+            }
+        } else {
+            .Err(fail_msg("unknown command '${o.cmd}' (try: bsup help)"))
+        }
+        match res {
+            .Ok(t) => emit(t),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bsup: ${e.message}")
+                1u8
+            }
+        }
+    }
+}
+
+test "Unit TOML parsing reads cmd, restart and cwd" {
+    let doc: toml.Value = toml.parse("name = \"tick\"\ncmd = \"while true; do date >> tick.txt; sleep 1; done\"\nrestart = \"always\"\ncwd = \"/tmp\"\n")?
+    assert doc.get_str("name") == .Some("tick")
+    assert doc.get_str("restart") == .Some("always")
+    assert doc.get_str("cwd") == .Some("/tmp")
+    assert doc.get_str("missing") == .None
+}
+
+test "UnitState encodes and decodes as JSON" {
+    let st = UnitState { name: "tick".clone(), pid: 4242i64, status: "running".clone(), restarts: 3u64 }
+    let text: str = std.json.encode(st)
+    assert text == "{\"name\":\"tick\",\"pid\":4242,\"status\":\"running\",\"restarts\":3}"
+    let back: UnitState = std.json.decode<UnitState>(text)?
+    assert back.pid == 4242i64
+    assert back.restarts == 3u64
+}
+
+test "esc_dq escapes quotes, backslashes, backticks and dollars" {
+    assert esc_dq("a\"b".clone()) == "a\\\"b"
+    assert esc_dq("a$$b".clone()) == "a\\$$b"
+    assert esc_dq("a`b".clone()) == "a\\`b"
+    assert esc_dq("a\\b".clone()) == "a\\\\b"
+}
+
+test "tail_lines keeps the last N lines and drops the trailing empty one" {
+    let text = "one\ntwo\nthree\nfour\n"
+    assert tail_lines(text.clone(), 2u64) == "three\nfour\n"
+    assert tail_lines(text.clone(), 10u64) == "one\ntwo\nthree\nfour\n"
+    assert tail_lines("".clone(), 5u64) == ""
+}
+
+test "is_alive is false for a non-positive pid" {
+    provide { std.sys.Host } {
+        assert !is_alive(0i64)
+        assert !is_alive(-5i64)
+    }
+}
