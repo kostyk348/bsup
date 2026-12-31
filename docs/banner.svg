@@ -18,7 +18,7 @@
 <rect x="0" y="0" width="1280" height="36" fill="#5fd7ff" opacity="0.06" class="scan" style="animation:scan 7s linear infinite"/>
 <rect x="0" y="0" width="8" height="320" fill="#5fd7ff"/>
 <rect x="8" y="300" width="1272" height="2" fill="url(#fade)"/>
-<g transform="translate(1060 76) scale(2.6)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="32" r="11"/><path d="M32 8 L32 16 M32 48 L32 56 M8 32 L16 32 M48 32 L56 32 M15 15 L21 21 M43 43 L49 49 M49 15 L43 21 M21 43 L15 49"/></g><circle cx="32" cy="32" r="4" fill="#46f2a0"/></g>
+<g transform="translate(1060 76) scale(2.6)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="32" r="10"/><circle cx="32" cy="32" r="20" stroke-dasharray="4 5" opacity="0.6"/><path d="M32 6 L32 12 M32 52 L32 58 M6 32 L12 32 M52 32 L58 32 M14 14 L18 18 M46 46 L50 50 M50 14 L46 18 M18 46 L14 50"/><path d="M32 22 L32 28 M32 36 L32 42 M22 32 L28 32 M36 32 L42 32"/></g><circle cx="32" cy="32" r="5" fill="#46f2a0"/><circle cx="32" cy="32" r="2" fill="#070b10"/></g>
 <rect width="1280" height="320" filter="url(#noise)" opacity="0.035"/>
 <text x="64" y="72" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="3" fill="#7d92a3">BLOOD · ZERO DEPS · AGENT TOOLBOX</text>
 <text x="64" y="156" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="58" font-weight="700" fill="#e8f1f2">bsup</text>
@@ -32,6 +32,6 @@
 <text x="284" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">systemd</text>
 <rect x="369" y="236" width="78" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
 <text x="383" y="256" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">agents</text>
-<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.3.0</text>
+<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.4.0</text>
 </g>
 </svg>
